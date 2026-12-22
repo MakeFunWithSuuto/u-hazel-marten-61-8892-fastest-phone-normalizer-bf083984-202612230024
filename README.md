@@ -16,13 +16,17 @@ MAKEFUN_INPUT_DIR=./in MAKEFUN_OUTPUT_DIR=./out node main.ts
 
 - `main.ts` is one line that loads `phone.cjs`, because Node.js strips the types of a `.ts` file at every start.
 - `phone.cjs` holds the rules as tables and the one function that applies them.
+- `package.json` names the module type, so Node.js does not search the parent directories for it.
 
 ## How it works
 
-1. The file is read from its last byte to its first, and the answers fill the output buffer from its end. Dropping `00`, `011` or a trunk 0 and adding `+1` never move the digits after them.
-2. Every byte of a line is stored, and the write position advances only for a digit, so noise costs no branch. A weight for each byte adds up to the line's count of digits, plus signs, letters and bad characters.
-3. A line with a letter or `#` goes through a small state machine that reads the extension backwards.
-4. The first four digits index a table that gives the allowed lengths and says whether a trunk 0 may follow the calling code.
+A run handles about 1 MB, and warming up and optimizing plain JavaScript for that costs more CPU than the work. The one hot function is therefore written by hand in the [asm.js](http://asmjs.org/spec/latest/) subset of JavaScript. Its types stand in the source, and V8 compiles it once, before its first call.
+
+1. The text is taken 64 KB at a time into one small block of memory that every chunk reuses. This saves page faults.
+2. A chunk is read from its last byte to its first, and its answers are written from the end of memory down. Dropping `00`, `011` or a trunk 0 and adding `+1` never move the digits after them.
+3. Every byte of a line is stored, and the place to store moves on only past a digit or a plus, so noise costs no branch. A table lookup for each byte adds up to one number that holds this place, the count of plus signs and the count of letters and bad characters.
+4. A line with a letter or `#` goes through a small state machine that reads the extension backwards. The extension's share is then taken out of that number.
+5. The first three digits index a 16 KB table that gives the allowed lengths and says whether a trunk 0 may follow the calling code.
 
 ---
 

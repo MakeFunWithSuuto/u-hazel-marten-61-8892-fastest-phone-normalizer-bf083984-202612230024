@@ -1,0 +1,6 @@
+{
+  "description": "Messy phone numbers to E.164 in the least CPU time",
+  "license": "MIT",
+  "private": true,
+  "type": "commonjs"
+}
