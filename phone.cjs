@@ -1,31 +1,27 @@
 'use strict';
-// The file is read from its last byte to its first and the answers fill the output buffer from its end.
-// Working backwards, a 00, 011 or trunk 0 is dropped and a +1 is added without moving the digits after it.
-// A run is so short that compiling `solve` costs as much as running it, so the rules live in tables
-// and `solve` stays small.
+// The text is taken a chunk at a time. A chunk is read from its last byte to its first and its answers are written
+// from the end of memory down, so a 00, 011 or trunk 0 is dropped and a +1 is added without moving the digits after it.
 const fs = require('fs');
 
-// V8 settings: optimize `solve` after a few calls, on this thread, and always whole (never from inside a loop), which
-// lets the compiler treat the tables and buffers below as constants. The binding is the one node:v8 wraps;
-// loading node:v8 itself takes 3 ms of CPU.
-process.noDeprecation = true;
-const setFlag = process.binding('v8').setFlagsFromString;
-setFlag('--no-concurrent-recompilation');
-setFlag('--no-use-osr');
-setFlag('--invocation-count-for-turbofan=20');
+// One small block of memory holds the tables, the chunk and its answers. Every chunk uses the same pages again.
+const CHUNK = 1 << 16;
+const ROOM = 1 << 20; // more than the tables, a chunk and 8 bytes of answer for each byte of a chunk of empty lines
+const KIND = 1024, NEXT = 2048, PLAN = 4096, TEXT = PLAN + 4096 * 4;
+const heap = new ArrayBuffer(ROOM);
+const bytes = Buffer.from(heap);
+const words = new Int32Array(heap);
 
-// weight[byte] is added up over a line: digits in bits 0-6, plus signs in 7-13, letters and # in 14-20, bad bytes above.
-const A_PLUS = 1 << 7, A_LETTER = 1 << 14, A_BAD = 1 << 21;
-const weight = new Int32Array(256).fill(A_BAD);
-weight.fill(1, 48, 58);
-weight.fill(A_LETTER, 65, 91);
-weight.fill(A_LETTER, 97, 123);
-weight[35] = A_LETTER;
-weight[43] = A_PLUS;
+// weight[byte], at address 0, is what a byte adds to the running sum of its line. Bits 0-19 of the sum are the address
+// the next byte is stored at, which a digit or a plus lowers by 1. Bits 20-25 count the plus signs and bits 26-31 the
+// letters and all other characters that are no noise. A line has 64 characters at most: only 64 letters wrap to 0,
+// and that line has no digit.
+const weight = words.subarray(0, 256).fill(1 << 26);
+weight.fill(-1, 48, 58);
+weight[43] = (1 << 20) - 1;
 for (const byte of [9, 10, 13, 32, 40, 41, 45, 46, 47]) weight[byte] = 0;
 
 // The extension of a line, read backwards from the line's end: next[state + kind[byte]] is the next state.
-const kind = new Uint8Array(256);
+const kind = bytes.subarray(KIND, KIND + 256);
 const KINDS = 16;
 const letters = '\0 0.xetnsio#';
 for (let k = 1; k < letters.length; k++) {
@@ -38,9 +34,9 @@ const START = 0; // blanks at the line's end, then states 1 to 6 for as many dig
 const GAP = 7 * KINDS; // blanks between the marker and the digits
 const DOT = 8 * KINDS; // the dot of "ext."
 const WORD = 9 * KINDS; // t, xt, then n, on, ion, ... xtension
-const MARKER = 19 * KINDS; // a whole marker
+const MARKER = 19 * KINDS; // a whole marker (304 in `solve`)
 const BROKEN = MARKER + 1;
-const next = new Uint16Array(MARKER).fill(BROKEN);
+const next = new Uint16Array(heap, NEXT, MARKER).fill(BROKEN);
 next[START + 1] = START;
 next[START + 2] = KINDS;
 for (let s = KINDS; s <= GAP; s += KINDS) {
@@ -56,22 +52,21 @@ next[DOT + 6] = WORD;
   next[WORD + j * KINDS + k] = j === 1 || j === 9 ? MARKER : WORD + (j + 1) * KINDS;
 });
 
-// plan[first four digits, a hex digit each]: bit n is set when a number of n digits (calling code and trunk 0
-// included) is good; CUT2 and CUT3 say that a trunk 0 follows a calling code of two or three digits.
-const CUT2 = 1 << 16, CUT3 = 1 << 17;
-const plan = new Int32Array(65536);
+// plan[first three digits, a hex digit each]: bit n is set when a number of n digits is good, a trunk 0 seen in the
+// three digits included. The other bits: NO0, the fourth digit may not be 0; CUT2, the third digit is a trunk 0 to
+// drop; CUT3, a 0 as the fourth digit is one.
+const NO0 = 1 << 16, CUT2 = 1 << 17, CUT3 = 1 << 18;
+const plan = words.subarray(PLAN >> 2, TEXT >> 2);
 const rows = (codes, trunk, ...lengths) => {
   for (const code of codes) {
     const size = code.length;
-    const span = 1 << (16 - 4 * size);
-    const from = parseInt(code, 16) * span;
-    const lead = span >> 4;
     let good = 0;
     for (const n of lengths) good |= 1 << (n + size);
-    plan.fill(good, from + lead, from + span);
-    if (trunk) {
-      if (size === 2) plan.fill((good << 1) | CUT2, from + 1, from + lead);
-      else plan[from] = (good << 1) | CUT3;
+    const from = parseInt(code, 16);
+    if (size === 3) plan[from] = good | (trunk ? CUT3 : NO0);
+    else {
+      plan.fill(good, from * 16 + 1, from * 16 + 10);
+      if (trunk) plan[from * 16] = (good << 1) | CUT2 | NO0;
     }
   }
 };
@@ -87,85 +82,123 @@ rows(['20', '60', '64', '82'], true, 8, 9, 10);
 rows(['46', '353'], true, 7, 8, 9);
 rows(['49'], true, 6, 7, 8, 9, 10, 11);
 rows(['234'], true, 8, 10);
-plan.fill(0x3f00, 0x3900, 0x3a00); // Italy, 6 to 11 digits, keeps its 0
-plan.fill(1 << 11, 0x1200, 0x1a00); // North America, 10 digits from 2 to 9
+plan.fill(0x3f00, 0x390, 0x39a); // Italy, 6 to 11 digits, keeps its 0
+plan.fill(1 << 11, 0x120, 0x1a0); // North America, 10 digits from 2 to 9
+
+// A run is so short that warming up and optimizing plain JavaScript costs more than the work itself. This function is
+// written in the asm.js subset, whose types stand in the source, so V8 compiles it once, before its first call.
+function Solver(stdlib, foreign, heap) {
+  'use asm';
+  var u8 = new stdlib.Uint8Array(heap);
+  var u16 = new stdlib.Uint16Array(heap);
+  var i32 = new stdlib.Int32Array(heap);
+
+  // Answers the lines that end at bytes i down to stop + 1. Their answers end at byte o - 1; returns where they start.
+  function solve(i, stop, o) {
+    i = i | 0;
+    stop = stop | 0;
+    o = o | 0;
+    var b = 0, sum = 0, p = 0, n = 0, state = 0, j = 0, tail = 0, plus = 0, zero = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0, info = 0, cut = 0;
+    while ((i | 0) > (stop | 0)) {
+      o = (o - 1) | 0;
+      u8[o >> 0] = 10;
+      j = i;
+      sum = (o - 1) | 0;
+      // Every byte is stored, and the place to store moves on only past a digit or a plus.
+      do {
+        i = (i - 1) | 0;
+        b = u8[i >> 0] | 0;
+        u8[(sum & 1048575) >> 0] = b;
+        sum = (sum + (i32[(b << 2) >> 2] | 0)) | 0;
+      } while ((b | 0) != 10);
+      if (sum >>> 26) {
+        // Letters: read the extension back to its marker and add up what it holds.
+        state = 0;
+        tail = 0;
+        do {
+          j = (j - 1) | 0;
+          b = u8[j >> 0] | 0;
+          tail = (tail + (i32[(b << 2) >> 2] | 0)) | 0;
+          state = u16[(2048 + ((state + (u8[(1024 + b) >> 0] | 0)) << 1)) >> 1] | 0;
+        } while ((state | 0) < 304);
+        if ((state | 0) == 304) {
+          // Take the extension out of the sum, and move the last 18 characters before it over its digits. A longer
+          // number is too long however it begins.
+          sum = (sum - tail) | 0;
+          tail = (0 - tail) & 7;
+          j = (o - 1) | 0;
+          do {
+            u8[j >> 0] = u8[(j - tail) >> 0] | 0;
+            j = (j - 1) | 0;
+          } while ((j | 0) >= ((o - 18) | 0));
+        }
+      }
+      // What was kept starts at p. A + may only be its first character, so the count of plus signs is 1 or 0 with it.
+      p = ((sum & 1048575) + 1) | 0;
+      n = (o - p) | 0;
+      plus = ((u8[p >> 0] | 0) == 43) | 0;
+      sum = ((sum >>> 20) - plus) | 0;
+      p = (p + plus) | 0;
+      d0 = u8[p >> 0] | 0;
+      d1 = u8[(p + 1) >> 0] | 0;
+      // Without a +: drop 00 or 011, or put a 1 before ten digits that begin with 2 to 9.
+      zero = (((d0 | 0) == 48) & (plus ^ 1)) | 0;
+      cut = (((d0 | 0) > 49) & ((n | 0) == 10) & (plus ^ 1)) | 0;
+      j = (((d1 | 0) == 49) & ((u8[(p + 2) >> 0] | 0) == 49)) | 0;
+      u8[(p - 1) >> 0] = 49;
+      p = (p - cut + ((0 - zero) & ((((d1 | 0) == 48) << 1) + (j * 3 | 0)))) | 0;
+      n = (o - p) | 0;
+      d0 = u8[p >> 0] | 0;
+      d1 = u8[(p + 1) >> 0] | 0;
+      d2 = u8[(p + 2) >> 0] | 0;
+      d3 = u8[(p + 3) >> 0] | 0;
+      info = i32[(4096 + (((d0 & 15) << 10) | ((d1 & 15) << 6) | ((d2 & 15) << 2))) >> 2] | 0;
+      zero = ((d3 | 0) == 48) | 0;
+      j = (info >> 18) & zero;
+      zero = (((info >> 16) & zero) | (j & ((u8[(p + 4) >> 0] | 0) == 48))) | 0;
+      if (((info >> (n - j)) & ((n | 0) < 15) & ((sum | 0) == 0) & (zero ^ 1)) | 0) {
+        // Move the calling code over a trunk 0. d2 is national after a code of two digits.
+        cut = (info >> 17) & 1;
+        p = (p + cut + j) | 0;
+        u8[(p + 2) >> 0] = d2 + ((d3 - d2) & (0 - cut));
+        u8[(p + 1) >> 0] = d1;
+        u8[p >> 0] = d0;
+        o = (p - 1) | 0;
+        u8[o >> 0] = 43;
+      } else {
+        o = (o - 7) | 0;
+        u8[o >> 0] = 73;
+        u8[(o + 1) >> 0] = 78;
+        u8[(o + 2) >> 0] = 86;
+        u8[(o + 3) >> 0] = 65;
+        u8[(o + 4) >> 0] = 76;
+        u8[(o + 5) >> 0] = 73;
+        u8[(o + 6) >> 0] = 68;
+      }
+    }
+    return o | 0;
+  }
+  return { solve: solve };
+}
+const solve = Solver(globalThis, null, heap).solve;
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const name = fs.readdirSync(inDir).find((f) => f.endsWith('.in'));
-const fd = fs.openSync(inDir + '/' + name, 'r');
-const size = fs.fstatSync(fd).size;
-const text = Buffer.allocUnsafeSlow(size + 2);
-text[0] = 10; // so that the first line, like every other, has an LF before it
-let end = 0;
-for (let got; end < size && (got = fs.readSync(fd, text, end + 1, size - end, null)) > 0;) end += got;
-if (end > 0 && text[end] !== 10) text[++end] = 10;
-const room = end * 8 + 80; // an empty line grows from 1 byte to 8; pages never written cost nothing
-const out = Buffer.allocUnsafeSlow(room + 8);
-const view = new DataView(out.buffer);
-let at = end;
-
-// Answers the lines that end from text[i] down to text[stop + 1]. Their answers end at out[o - 1]; returns where
-// they start and leaves the LF of the next line to answer in `at`.
-function solve(i, stop, o) {
-  while (i > stop) {
-    out[--o] = 10;
-    const line = i;
-    let sum = 0;
-    let b = 0;
-    do {
-      b = text[--i];
-      out[o - 1 - (sum & 127)] = b;
-      sum += weight[b];
-    } while (b !== 10);
-    if (sum >= A_LETTER && sum < A_BAD) {
-      let j = line;
-      let s = START;
-      do s = next[s + kind[text[--j]]];
-      while (s < MARKER);
-      if (s === MARKER) {
-        sum = 0;
-        do {
-          b = text[--j];
-          out[o - 1 - (sum & 127)] = b;
-          sum += weight[b];
-        } while (b !== 10);
-      }
-    }
-    let n = sum & 127;
-    let p = o - n;
-    let word = view.getInt32(p);
-    if (sum < A_PLUS) {
-      if (word >> 16 === 0x3030) p += 2;
-      else if (word >> 8 === 0x303131) p += 3;
-      else if (n === 10 && word >= 0x32000000) out[--p] = 49;
-      word = view.getInt32(p);
-      n = o - p;
-    } else {
-      let j = i;
-      do b = text[++j];
-      while (weight[b] === 0);
-      if (b !== 43 || sum >= 2 * A_PLUS) n = 99;
-    }
-    let four = word & 0x0f0f0f0f;
-    four = (four | (four >> 4)) & 0xff00ff;
-    const info = plan[(four | (four >> 8)) & 0xffff];
-    if (n < 15 && (info >> n) & 1 && (info < CUT3 || out[p + 4] !== 48)) {
-      if (info < CUT2) p--;
-      else if (info < CUT3) word = (word & 0xffff0000) | ((word & 255) << 8);
-      view.setInt32(p, 0x2b000000 | (word >> 8));
-      o = p;
-    } else {
-      o -= 7;
-      view.setInt32(o, 0x494e5641);
-      view.setInt32(o + 4, 0x4c49440a);
-    }
+const input = fs.openSync(inDir + '/' + name, 'r');
+const output = fs.openSync(outDir + '/' + name.slice(0, -3) + '.out', 'w');
+bytes[TEXT] = 10; // so that the first line, like every other, has an LF before it
+let end = TEXT;
+for (;;) {
+  const got = fs.readSync(input, bytes, end + 1, TEXT + CHUNK - end, null);
+  end += got;
+  if (got === 0) {
+    if (end === TEXT) break;
+    bytes[++end] = 10;
   }
-  at = i;
-  return o;
+  const last = bytes.lastIndexOf(10, end);
+  for (let at = solve(last, TEXT, ROOM); at < ROOM;) at += fs.writeSync(output, bytes, at, ROOM - at);
+  bytes.copyWithin(TEXT + 1, last + 1, end + 1);
+  end += TEXT - last;
 }
-
-let start = room;
-while (at > 0) start = solve(at, Math.max(at - 1024, 0), start);
-fs.writeFileSync(outDir + '/' + name.slice(0, -3) + '.out', out.subarray(start, room));
 process.reallyExit(0);
